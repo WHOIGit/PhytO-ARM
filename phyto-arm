@@ -21,11 +21,17 @@ import urllib.request
 import yaml
 
 
+_OMIT = object()
+
+
 def flatten_value(value, parent_key='', sep='.', *, keep_empty_lists=False):
     """Flatten a nested value (dict or list) using dot-separated keys.
 
     Lists are flattened using integer indices (e.g., outlets.0.name).
+    None values and empty dictionaries are omitted.
     """
+    if value is None:
+        return []
     items = []
     if isinstance(value, dict):
         for k, v in value.items():
@@ -45,99 +51,105 @@ def flatten_dict(d, parent_key='', sep='.', *, keep_empty_lists=False):
     return dict(flatten_value(d, parent_key, sep, keep_empty_lists=keep_empty_lists))
 
 
+def prune_params(value, *, keep_empty_lists=False):
+    """Recursively drop None values, empty dicts, and (optionally) empty lists."""
+    if value is None:
+        return _OMIT
+    if isinstance(value, dict):
+        cleaned = {}
+        for k, v in value.items():
+            item = prune_params(v, keep_empty_lists=keep_empty_lists)
+            if item is not _OMIT:
+                cleaned[k] = item
+        return cleaned if cleaned else _OMIT
+    if isinstance(value, list):
+        cleaned = [
+            item for item in (prune_params(x, keep_empty_lists=keep_empty_lists) for x in value)
+            if item is not _OMIT
+        ]
+        if not cleaned and not keep_empty_lists:
+            return _OMIT
+        return cleaned
+    return value
+
+
 def convert_to_ros2_params(config, launch_name=None):
-    """
-    Convert the deployment config to ROS 2 parameters.
-
-    The deployment config uses nested dictionaries:
-        winch:
-          range:
-            min: 0.7
-
-    ROS2 expects:
-        /**:
-          ros__parameters:
-            winch.range.min: 0.7
-    """
+    """Convert the deployment config into per-node ROS 2 parameter blocks."""
+    config = config or {}
     if launch_name == 'simulator':
         launch_name = 'sim_arm_ifcb'
-    flat_params = flatten_dict(config)
 
-    # Filter out None values and unsupported types
-    filtered_params = {}
-    for k, v in flat_params.items():
-        if v is None:
-            continue
-        # ROS2 parameters support: bool, int, float, str, and homogeneous lists
-        if isinstance(v, (bool, int, float, str)):
-            filtered_params[k] = v
-        elif isinstance(v, list) and len(v) > 0:
-            # Check if list is homogeneous and of supported types
-            first_type = type(v[0])
-            if first_type in (bool, int, float, str) and all(isinstance(x, first_type) for x in v):
-                filtered_params[k] = v
-
-    params = {'/**': {'ros__parameters': filtered_params}}
+    params = {}
 
     if launch_name in ('sim_arm_ifcb', 'sim_arm_chanos'):
         arm = launch_name[len('sim_'):]
-        motor_sim = (config.get(arm) or {}).get('mac400_sim')
+        motor_sim = flatten_dict((config.get(arm) or {}).get('mac400_sim') or {})
         if motor_sim:
-            params[f'/{arm}/mac400_sim'] = {'ros__parameters': flatten_dict(motor_sim)}
-        ctd = (config.get(arm) or {}).get('ctd')
+            params[f'/{arm}/mac400_sim'] = {'ros__parameters': motor_sim}
+        ctd = flatten_dict((config.get(arm) or {}).get('ctd') or {})
         if ctd:
-            params[f'/{arm}/ctd_sim'] = {'ros__parameters': flatten_dict(ctd)}
+            params[f'/{arm}/ctd_sim'] = {'ros__parameters': ctd}
 
         # The simulated drum uses its arm's winch geometry.
         drum = dict((config.get(arm) or {}).get('winch_drum') or {})
+        winch_cfg = (config.get(arm) or {}).get('winch') or {}
         for key in ('gear_ratio', 'spool_circumference'):
-            source = f'{arm}.winch.{key}'
-            if source in filtered_params:
-                drum[key] = filtered_params[source]
+            if winch_cfg.get(key) is not None:
+                drum[key] = winch_cfg[key]
+        drum = flatten_dict(drum)
         if drum:
             params[f'/{arm}/winch_drum'] = {'ros__parameters': drum}
     else:
         ctd = (config.get('arm_chanos') or {}).get('ctd') or {}
-        if ctd.get('channels') is not None:
-            params['/arm_chanos/ctd'] = {'ros__parameters': {'channels': ctd['channels']}}
+        channels = prune_params(ctd.get('channels'))
+        if channels is not _OMIT:
+            params['/arm_chanos/ctd'] = {'ros__parameters': {'channels': channels}}
 
     for arm in ('arm_chanos', 'arm_ifcb'):
         settings = config.get(arm) or {}
         winch = dict(settings.get('winch') or {})
         if settings.get('ctd_topic') is not None:
             winch['ctd_topic'] = settings['ctd_topic']
+        winch = flatten_dict(winch)
         if winch:
-            params[f'/{arm}/winch'] = {'ros__parameters': flatten_dict(winch)}
+            params[f'/{arm}/winch'] = {'ros__parameters': winch}
         base = {key: settings[key] for key in ('geofence', 'winch', 'winch_enabled') if key in settings}
         arm_params = flatten_dict(base)
         if arm == 'arm_chanos' and settings.get('tasks'):
             tasks = dict(settings['tasks'])
-            if 'default_steps' in tasks:
+            if tasks.get('default_steps') is not None:
                 tasks['default_steps'] = [float(step) for step in tasks['default_steps']]
             peak = dict(tasks.get('profiler_peak') or {})
-            if 'offset_steps' in peak:
+            if peak.get('offset_steps') is not None:
                 peak['offset_steps'] = [float(step) for step in peak['offset_steps']]
                 tasks['profiler_peak'] = peak
-            arm_params['tasks'] = tasks
+            cleaned_tasks = prune_params(tasks)
+            if cleaned_tasks is not _OMIT:
+                arm_params['tasks'] = cleaned_tasks
         elif settings.get('tasks'):
-            arm_params['tasks'] = settings['tasks']
+            cleaned_tasks = prune_params(settings['tasks'])
+            if cleaned_tasks is not _OMIT:
+                arm_params['tasks'] = cleaned_tasks
         if arm_params:
             params[f'/{arm}/arm'] = {'ros__parameters': arm_params}
 
     # Native nodes read parameters relative to their own node name.
     ifcb_arm = config.get('arm_ifcb') or {}
-    maintenance = ifcb_arm.get('ifcb_maintenance')
-    if maintenance:
+    maintenance = prune_params(ifcb_arm.get('ifcb_maintenance'))
+    if maintenance is not _OMIT:
         params['/arm_ifcb/ifcb_runner'] = {'ros__parameters': {'ifcb_maintenance': maintenance}}
     profiler = dict(ifcb_arm.get('profiler') or {})
     if ifcb_arm.get('ctd_topic') is not None:
         profiler['ctd_topic'] = ifcb_arm['ctd_topic']
     seatrac = config.get('seatrac') or {}
     outlets = seatrac.get('outlets') or []
-    if outlets:
-        params['/seatrac'] = {'ros__parameters': {
-            'outlets.' + outlet['name']: outlet['outlet'] for outlet in outlets
-        }}
+    seatrac_outlets = {
+        'outlets.' + outlet['name']: outlet['outlet']
+        for outlet in outlets
+        if isinstance(outlet, dict) and outlet.get('name') is not None and outlet.get('outlet') is not None
+    }
+    if seatrac_outlets:
+        params['/seatrac'] = {'ros__parameters': seatrac_outlets}
     starlink = dict(config.get('seatrac_starlink_manager') or {})
     if config.get('alerts'):
         starlink['alerts'] = config['alerts']
@@ -155,9 +167,9 @@ def convert_to_ros2_params(config, launch_name=None):
         ('/arm_ifcb/ctd_comms', (config.get('arm_ifcb') or {}).get('ctd_comms')),
     ):
         if settings:
-            params[node] = {
-                'ros__parameters': flatten_dict(settings, keep_empty_lists=(node == '/web'))
-            }
+            flat = flatten_dict(settings, keep_empty_lists=(node == '/web'))
+            if flat:
+                params[node] = {'ros__parameters': flat}
     return params
 
 
@@ -167,8 +179,9 @@ def prep_ros2_launch(args, config, env, package, launchfile, params_file=None):
     rl_args = ['ros2', 'launch', package, 'required.launch.py', f'launch_file:={launchfile}']
     rl_args.append(f'config_file:={os.path.abspath(args.config)}')
 
-    for launch_arg, value in config.get('launch_args', {}).items():
-        rl_args.append(f'{launch_arg}:={value}')
+    for launch_arg, value in (config.get('launch_args') or {}).items():
+        if value is not None:
+            rl_args.append(f'{launch_arg}:={value}')
 
     # Pass the ROS2 params file if provided
     if params_file is not None:
@@ -217,30 +230,39 @@ def start(args):
     env = dict(os.environ)
 
     # Define an atexit handler that can be used to terminate subprocesses.
-    def cleanup(name, proc, dont_kill=False):
+    def cleanup(name, proc, dont_kill=False, timeout=15.0):
         if proc.returncode is not None:  # already dead
             return
 
         try:
             print(f'terminating {name} ({proc.pid})')
             proc.send_signal(signal.SIGINT)
-            proc.wait(5.0)
+            proc.wait(timeout)
         except subprocess.TimeoutExpired:
             if dont_kill:
                 print(f'failed to terminate {name} ({proc.pid}), '
                         'but refusing to kill')
             else:
                 print(f'failed to terminate {name} ({proc.pid}), killing')
-                proc.kill()
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
 
             proc.wait()
             print(f'{name} ({proc.pid}) eventually exited')
 
+    # Ensure SIGTERM runs atexit cleanup whether we are PID 1 or a child process.
+    def handle_sigterm(signum, frame):
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, handle_sigterm)
+
     # Set up alerts for when we terminate
-    atexit.register(send_alerts, config.get('alerts', []), config.get('name'), args.launch_name)
+    atexit.register(send_alerts, config.get('alerts') or [], config.get('name'), args.launch_name)
 
     # Allow the config to override where logs are stored
-    log_dir = config.get('launch_args', {}).get('log_dir')
+    log_dir = (config.get('launch_args') or {}).get('log_dir')
     if log_dir is not None:
         env['ROS_LOG_DIR'] = log_dir
 
@@ -250,25 +272,30 @@ def start(args):
         # Start the rosbag logging process. We run this separately from the main
         # launch file so that if the main nodes crash, we don't terminate the rosbag
         # prematurely.
-        command, env = prep_ros2_launch(args, config, env, 'phyto_arm', 'rosbag.launch.xml')
-        rosbag = subprocess.Popen(command, env=env)
+        command, env = prep_ros2_launch(args, config, env, 'phyto_arm', 'rosbag.launch.py')
+        rosbag = subprocess.Popen(command, env=env, start_new_session=True)
         children[rosbag.pid] = rosbag
-        atexit.register(lambda: cleanup('rosbag record', rosbag, dont_kill=True))
+        atexit.register(lambda: cleanup('rosbag record', rosbag, dont_kill=True, timeout=30.0))
 
     # Prepare our ros2 launch command
-    launchfile = 'simulator.launch.py' if args.launch_name == 'simulator' else f'{args.launch_name}.launch.xml'
+    launchfile = f'{args.launch_name}.launch.py'
     command, env = prep_ros2_launch(args, config, env, 'phyto_arm', launchfile, params_file.name)
-    nodes = subprocess.Popen(command, env=env)
+    nodes = subprocess.Popen(command, env=env, start_new_session=True)
     children[nodes.pid] = nodes
-    atexit.register(lambda: cleanup('nodes', nodes))
+    atexit.register(lambda: cleanup('nodes', nodes, timeout=15.0))
 
     # As container PID 1 we may also reap adopted children.
-    while True:
-        pid, status = os.wait()
-        if pid in children:
-            # os.wait() reaped this child before Popen could record its status.
-            children[pid].returncode = os.WEXITSTATUS(status) if os.WIFEXITED(status) else -1
-            return
+    try:
+        while True:
+            pid, status = os.wait()
+            if pid in children:
+                # os.wait() reaped this child before Popen could record its status.
+                rc = os.WEXITSTATUS(status) if os.WIFEXITED(status) else 128 + os.WTERMSIG(status)
+                children[pid].returncode = rc
+                # Any unexpected child exit is a failure even if ros2 launch returned 0 via Shutdown().
+                return rc if rc != 0 else 1
+    except KeyboardInterrupt:
+        return 0
 
 
 if __name__ == '__main__':
@@ -288,6 +315,6 @@ if __name__ == '__main__':
     args = parser.parse_args()
 
     # Invoke the handler for this subcommand
-    {
+    sys.exit({
         'start': start,
-    }[args.command](args)
+    }[args.command](args))

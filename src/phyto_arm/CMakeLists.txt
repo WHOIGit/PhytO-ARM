@@ -28,7 +28,7 @@ install(PROGRAMS
 # Install launch files
 install(DIRECTORY launch/
   DESTINATION share/${PROJECT_NAME}/launch
-  FILES_MATCHING PATTERN "*.launch.xml" PATTERN "*.launch.py" PATTERN "*.params.yaml"
+  FILES_MATCHING PATTERN "*.launch.py" PATTERN "*.params.yaml"
 )
 
 if(BUILD_TESTING)
@@ -36,8 +36,8 @@ if(BUILD_TESTING)
   find_package(launch_testing_ament_cmake REQUIRED)
   add_launch_test(test/chanos_cast_test.py TIMEOUT 40)
   add_launch_test(test/winch_shutdown_test.py TIMEOUT 40)
-  foreach(module arm_chanos arm_ifcb lock_manager network_data_capture profiler
-                 seatrac_starlink_manager)
+  foreach(module arm_chanos arm_ifcb deployment lock_manager network_data_capture
+                 profiler queued_action seatrac_starlink_manager)
     ament_add_pytest_test(${module}_tests tests/${module}_tests.py)
   endforeach()
 endif()
