@@ -8,7 +8,7 @@ from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction, SetLaunchConfiguration, Shutdown
 from launch.conditions import IfCondition, UnlessCondition
 from launch.launch_description_sources import AnyLaunchDescriptionSource
-from launch.substitutions import EnvironmentVariable, LaunchConfiguration, PathJoinSubstitution
+from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
 from launch_ros.substitutions import FindPackageShare
 from phyto_arm.deployment import convert_to_ros2_params
@@ -39,7 +39,6 @@ def generate_launch_description():
     mock_ifcb = LaunchConfiguration('mock_ifcb')
     motor_port = LaunchConfiguration('motor_modbus_port')
     config = PathJoinSubstitution([FindPackageShare('phyto_arm'), 'configs', 'example.yaml'])
-    replay = PathJoinSubstitution([EnvironmentVariable('HOME'), 'ifcb-replay'])
 
     return LaunchDescription([
         DeclareLaunchArgument('config_file', default_value=config),
@@ -48,7 +47,7 @@ def generate_launch_description():
         DeclareLaunchArgument('ctd', default_value='direct', choices=['direct', 'aml', 'rbr']),
         DeclareLaunchArgument('gpsd', default_value='false'),
         DeclareLaunchArgument('gui', default_value='true'),
-        DeclareLaunchArgument('ifcb_replay_dir', default_value=replay),
+        DeclareLaunchArgument('ifcb_simulator_dir', default_value=''),
         DeclareLaunchArgument('mock_ifcb', default_value='true'),
         DeclareLaunchArgument('dli_port', default_value='18080'),
         DeclareLaunchArgument('gpsd_port', default_value='29470'),
@@ -66,6 +65,6 @@ def generate_launch_description():
                 ctd=ctd, dli_port=LaunchConfiguration('dli_port'), gpsd=gpsd, gpsd_port=gpsd_port,
                 gui=LaunchConfiguration('gui'), mock_ifcb=mock_ifcb, motor_modbus_port=motor_port),
         Node(package='phyto_sim_utils', executable='run_ifcb_emulator', name='ifcb_emulator',
-             condition=UnlessCondition(mock_ifcb), arguments=[LaunchConfiguration('ifcb_replay_dir')],
+             condition=UnlessCondition(mock_ifcb), arguments=[LaunchConfiguration('ifcb_simulator_dir')],
              output='screen', on_exit=[Shutdown()]),
     ])
