@@ -3,9 +3,7 @@ from unittest.mock import Mock
 
 from ds_sensor_msgs.msg import Ctd, DepthPressure
 from phyto_arm import profiler_node as profiler
-from phyto_arm_msgs.action import MoveToDepth
-from rclpy.serialization import serialize_message
-from rospy_too_interfaces.msg import ActionEvent
+from phyto_arm_msgs.msg import MoveToDepthFinished
 
 
 def test_bad_field_drops_one_cast(monkeypatch):
@@ -23,14 +21,14 @@ def test_bad_field_drops_one_cast(monkeypatch):
 
     for field in ('missing', 'temperature'):
         settings['data_field'] = field
-        profiler.on_action_start(node, Mock(), ActionEvent(payload_type='phyto_arm_msgs/action/MoveToDepth_Goal'))
+        profiler.on_action_start(node, Mock(), None)
         for i in (1, 2):
             depth = DepthPressure(depth=float(i))
             data = Ctd(temperature=float(i))
             depth.header.stamp.sec = data.header.stamp.sec = i
             profiler.record_data(profiler.depth_msgs, depth)
             profiler.record_data(profiler.data_msgs, data)
-        profiler.on_action_stop(node, pub, ActionEvent(payload_type='phyto_arm_msgs/action/MoveToDepth_Result', payload=serialize_message(MoveToDepth.Result())))
+        profiler.on_action_stop(node, pub, MoveToDepthFinished())
         assert profiler.action_stopped_ev.is_set()
         if field == 'missing':
             node.get_logger().error.assert_called_once()
