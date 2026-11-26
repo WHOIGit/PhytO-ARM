@@ -16,7 +16,9 @@
 #
 # Environment Variables:
 #   DOCKER           Container runtime to use (default: docker)
-#   SYMLINK_INSTALL  If "true", use --symlink-install and copy build/ dirs
+#   SYMLINK_INSTALL  If "true" (default), build local packages with --symlink-install
+#                    and copy their build/ and src/ trees so bind-mounting /app/src/<pkg>
+#                    takes effect without rebuilding.
 
 set -euo pipefail
 
@@ -25,7 +27,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 DOCKERFILE="$PROJECT_ROOT/Dockerfile"
 DOCKER=${DOCKER:-docker}
-SYMLINK_INSTALL=${SYMLINK_INSTALL:-false}
+SYMLINK_INSTALL=${SYMLINK_INSTALL:-true}
 VERIFY_MODE=false
 
 # Parse arguments
@@ -77,8 +79,18 @@ fi
 
 # Generate build stages using awk (bash read collapses consecutive tabs)
 TEMP_STAGES=$(mktemp)
-awk -F'\t' -v dep_file="$TEMP_DEP_GRAPH" -v symlink="$SYMLINK_INSTALL" '
+awk -F'\t' -v dep_file="$TEMP_DEP_GRAPH" -v pkg_file="$TEMP_PKG_INFO" -v symlink="$SYMLINK_INSTALL" '
 BEGIN {
+    # Load package metadata so dependency copies know local vs external packages
+    while ((getline line < pkg_file) > 0) {
+        split(line, parts, "\t")
+        if (parts[1] != "") {
+            pkg_path[parts[1]] = parts[2]
+            pkg_ext[parts[1]] = parts[3]
+        }
+    }
+    close(pkg_file)
+
     # Load dependency graph
     while ((getline line < dep_file) > 0) {
         split(line, parts, "\t")
@@ -157,21 +169,28 @@ function get_all_deps(pkg, visited,    i, n, dep_list, dep, result) {
         }
     }
 
-    # Copy all transitive dependencies
+    # Copy all transitive dependencies (including build/ and src/ for symlinked local packages)
     for (i = 1; i <= dep_count; i++) {
-        print "COPY --from=build-" dep_list[i] " /app/install/" dep_list[i] " /app/install/" dep_list[i]
-        if (symlink == "true") {
-            print "COPY --from=build-" dep_list[i] " /app/build/" dep_list[i] " /app/build/" dep_list[i]
+        dep = dep_list[i]
+        print "COPY --from=build-" dep " /app/install/" dep " /app/install/" dep
+        if (symlink == "true" && pkg_ext[dep] == "false") {
+            print "COPY --from=build-" dep " /app/build/" dep " /app/build/" dep
+            if (pkg_path[dep] != "") {
+                print "COPY --from=build-" dep " /app/src/" pkg_path[dep] " /app/src/" pkg_path[dep]
+            }
+            if (dep == "phyto_arm") {
+                print "COPY --from=build-phyto_arm /app/phyto-arm ./phyto-arm"
+                print "COPY --from=build-phyto_arm /app/configs/example.yaml ./configs/example.yaml"
+            }
         }
     }
 
-    # Build command
+    # Build command (symlink-install local packages only so external build/src trees stay out of runtime)
     cmake_args = ""
     symlink_flag = ""
     if (is_external == "true") {
         cmake_args = "--cmake-args -DBUILD_TESTING=OFF "
-    }
-    if (symlink == "true") {
+    } else if (symlink == "true") {
         symlink_flag = "--symlink-install "
     }
 
